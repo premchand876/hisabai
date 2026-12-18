@@ -1,0 +1,16 @@
+.env
+backend/.env
+uploads_dev/
+backend/uploads_dev/
+.venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+.DS_Store
+*.tsbuildinfo

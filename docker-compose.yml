@@ -1,0 +1,31 @@
+# UNVERIFIED: delivered for machines with Docker; not tested in the build VM
+# (no Docker available there). The verified path is the native run in README.md.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: hisabai
+      POSTGRES_PASSWORD: hisabai
+      POSTGRES_DB: hisabai
+    ports: ["5432:5432"]
+    volumes: ["hisabai_pgdata:/var/lib/postgresql/data"]
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  mailpit:
+    image: axllent/mailpit:latest
+    ports: ["1025:1025", "8025:8025"]
+  backend:
+    build: ./backend
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://hisabai:hisabai@postgres:5432/hisabai
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+    ports: ["8000:8000"]
+    depends_on: [postgres, redis]
+  frontend:
+    build: ./frontend
+    ports: ["5173:5173"]
+    depends_on: [backend]
+volumes:
+  hisabai_pgdata:

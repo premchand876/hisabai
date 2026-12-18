@@ -1,0 +1,20 @@
+"""Versioned API router (/api/v1)."""
+from fastapi import APIRouter
+from app.api.v1.endpoints import (agent, approvals, auth, businesses,
+                                   dashboard, documents, finance, health, reports)
+api_router = APIRouter()
+api_router.include_router(health.router)
+api_router.include_router(auth.router)
+api_router.include_router(businesses.router)
+api_router.include_router(finance.customers_router)
+api_router.include_router(finance.invoices_router)
+api_router.include_router(finance.payments_router)
+api_router.include_router(finance.expenses_router)
+api_router.include_router(dashboard.router)
+api_router.include_router(documents.router)
+api_router.include_router(agent.router)
+api_router.include_router(approvals.reminders_router)
+api_router.include_router(approvals.approvals_router)
+api_router.include_router(reports.router)
+api_router.include_router(reports.invoice_pdf_router)
+api_router.include_router(reports.audit_router)

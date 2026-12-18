@@ -1,0 +1,24 @@
+[project]
+name = "hisabai-backend"
+version = "0.1.0"
+description = "HisabAI — AI-Powered Finance Operations SaaS for SMEs (FastAPI backend)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.168.2",
+    "uvicorn[standard]==0.58.0",
+    "SQLAlchemy==2.1.10",
+    "alembic==1.20.1",
+    "psycopg[binary]==3.3.10",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "email-validator==2.4.0",
+    "PyJWT==2.15.1",
+    "pwdlib[argon2]==0.4.2",
+    "python-multipart==0.0.36",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "httpx==0.29.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
