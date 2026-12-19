@@ -1,10 +1,63 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Loader2, MessageSquarePlus, Send, Sparkles, Wrench } from "lucide-react";
+import {
+  CheckCircle2, Loader2, MessageSquarePlus, Mic, MicOff, Send, Sparkles,
+  Square, Volume2, Wrench,
+} from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { pkr } from "../lib/finance";
+
+interface BrowserRecognitionAlternative {
+  readonly transcript: string;
+}
+
+interface BrowserRecognitionResult {
+  readonly isFinal: boolean;
+  readonly length: number;
+  readonly [index: number]: BrowserRecognitionAlternative;
+}
+
+interface BrowserRecognitionResultList {
+  readonly length: number;
+  readonly [index: number]: BrowserRecognitionResult;
+}
+
+interface BrowserRecognitionEvent extends Event {
+  readonly resultIndex: number;
+  readonly results: BrowserRecognitionResultList;
+}
+
+interface BrowserRecognitionErrorEvent extends Event {
+  readonly error: string;
+}
+
+interface BrowserSpeechRecognition extends EventTarget {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult: ((event: BrowserRecognitionEvent) => void) | null;
+  onerror: ((event: BrowserRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+interface BrowserSpeechRecognitionConstructor {
+  new (): BrowserSpeechRecognition;
+}
+
+type VoiceLanguage = "ur-roman" | "ur" | "en";
+
+const VOICE_LANGUAGES: Record<VoiceLanguage, string> = {
+  "ur-roman": "ur-PK",
+  ur: "ur-PK",
+  en: "en-US",
+};
+const VOICE_INPUT_UNSUPPORTED =
+  "Voice input is not supported in this browser. Please use Chrome or Edge.";
 
 interface Source { type: string; id: string; name?: string; invoice_number?: string }
 interface ProposedAction {
@@ -59,6 +112,31 @@ function SourceChips({ sources }: { sources: Source[] }) {
       ))}
     </div>
   );
+}
+
+function recognitionConstructor(): BrowserSpeechRecognitionConstructor | undefined {
+  const browser = window as Window & {
+    SpeechRecognition?: BrowserSpeechRecognitionConstructor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
+  };
+  return browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
+}
+
+function appendTranscript(base: string, transcript: string): string {
+  if (!base.trim()) return transcript;
+  if (!transcript) return base;
+  const separator = /\s$/.test(base) ? "" : " ";
+  return `${base}${separator}${transcript}`;
+}
+
+function cleanSpeechText(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*#`_~]/g, "")
+    .replace(/^\s*[-•]\s+/gm, "")
+    .replace(/([!?.,])\1+/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
 }
 
 function ActionCard({ action }: { action: ProposedAction }) {
@@ -149,7 +227,22 @@ export function AgentPage() {
   const [input, setInput] = useState("");
   const [error, setError] = useState("");
   const [localMessages, setLocalMessages] = useState<ChatMessage[]>([]);
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("ur-roman");
+  const [isListening, setIsListening] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState("");
+  const [voiceError, setVoiceError] = useState("");
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const recognitionBaseRef = useRef("");
+  const finalTranscriptRef = useRef<Map<number, string>>(new Map());
+  const recognizedTranscriptRef = useRef("");
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const recognitionAvailable = typeof window !== "undefined"
+    && Boolean(recognitionConstructor());
+  const speechAvailable = typeof window !== "undefined"
+    && "speechSynthesis" in window
+    && typeof SpeechSynthesisUtterance !== "undefined";
 
   const conversations = useQuery({
     queryKey: ["agent-conversations", bizId],
@@ -166,6 +259,43 @@ export function AgentPage() {
     ? (detail.data?.messages ?? localMessages)
     : localMessages;
   const lastMode = [...messages].reverse().find((m) => m.mode)?.mode ?? null;
+
+  const stopSpeaking = () => {
+    if (!speechAvailable) return;
+    window.speechSynthesis.cancel();
+    utteranceRef.current = null;
+    setSpeakingMessageId(null);
+  };
+
+  const stopListening = () => {
+    const recognition = recognitionRef.current;
+    if (!recognition) return;
+    try {
+      recognition.stop();
+    } catch {
+      try {
+        recognition.abort();
+      } catch {
+        setVoiceError("Could not stop voice recognition. Please try again.");
+      }
+      recognitionRef.current = null;
+      setIsListening(false);
+    }
+  };
+
+  useEffect(() => () => {
+    const recognition = recognitionRef.current;
+    if (recognition) {
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      recognition.abort();
+      recognitionRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -199,7 +329,132 @@ export function AgentPage() {
     send.mutate(message);
   };
 
+  const toggleListening = () => {
+    if (isListening) {
+      stopListening();
+      return;
+    }
+    const Recognition = recognitionConstructor();
+    if (!Recognition) {
+      setVoiceError(VOICE_INPUT_UNSUPPORTED);
+      return;
+    }
+
+    const recognition = new Recognition();
+    recognition.lang = VOICE_LANGUAGES[voiceLanguage];
+    recognition.interimResults = true;
+    recognition.continuous = true;
+    recognitionBaseRef.current = input;
+    finalTranscriptRef.current.clear();
+    recognizedTranscriptRef.current = "";
+    recognitionRef.current = recognition;
+    setVoiceError("");
+    setVoiceStatus("Listening… speak now");
+    setIsListening(true);
+
+    recognition.onresult = (event) => {
+      const interim: string[] = [];
+      for (let index = 0; index < event.results.length; index += 1) {
+        const result = event.results[index];
+        const transcript = result[0]?.transcript.trim();
+        if (!transcript) continue;
+        if (result.isFinal) {
+          finalTranscriptRef.current.set(index, transcript);
+        } else {
+          interim.push(transcript);
+        }
+      }
+      const completed = [...finalTranscriptRef.current.entries()]
+        .sort(([left], [right]) => left - right)
+        .map(([, transcript]) => transcript);
+      const transcript = [...completed, ...interim].join(" ").trim();
+      if (transcript) {
+        recognizedTranscriptRef.current = transcript;
+        setInput(appendTranscript(recognitionBaseRef.current, transcript));
+        setVoiceStatus("Listening… speak now");
+      }
+    };
+    recognition.onerror = (event) => {
+      const messages: Record<string, string> = {
+        "not-allowed": "Microphone permission was denied. Allow microphone access and try again.",
+        "service-not-allowed": "Microphone permission was denied. Allow microphone access and try again.",
+        "audio-capture": "No microphone was found. Connect a microphone and try again.",
+        "no-speech": "No speech was detected. Try speaking closer to the microphone.",
+        network: "Voice recognition had a network error. Check your connection and try again.",
+      };
+      setVoiceError(messages[event.error]
+        ?? "Voice recognition failed. Please try again or type your message.");
+      setVoiceStatus("");
+      setIsListening(false);
+      recognitionRef.current = null;
+    };
+    recognition.onend = () => {
+      if (recognitionRef.current !== recognition) return;
+      recognitionRef.current = null;
+      setIsListening(false);
+      setVoiceStatus(recognizedTranscriptRef.current
+        ? "Transcript ready — review it, then press Ask."
+        : "");
+    };
+    try {
+      recognition.start();
+    } catch (startError) {
+      recognitionRef.current = null;
+      setIsListening(false);
+      setVoiceStatus("");
+      const permissionDenied = startError instanceof DOMException
+        && startError.name === "NotAllowedError";
+      setVoiceError(permissionDenied
+        ? "Microphone permission was denied. Allow microphone access and try again."
+        : "Could not start voice recognition. Check microphone access and try again.");
+    }
+  };
+
+  const toggleSpeaking = (message: ChatMessage) => {
+    if (!speechAvailable) return;
+    if (speakingMessageId === message.id) {
+      stopSpeaking();
+      return;
+    }
+    window.speechSynthesis.cancel();
+    utteranceRef.current = null;
+    setSpeakingMessageId(null);
+    const text = cleanSpeechText(message.content);
+    if (!text) return;
+    const utterance = new SpeechSynthesisUtterance(text);
+    const lang = VOICE_LANGUAGES[voiceLanguage];
+    utterance.lang = lang;
+    const voices = window.speechSynthesis.getVoices();
+    utterance.voice = voices.find((voice) =>
+      voice.lang.toLowerCase() === lang.toLowerCase())
+      ?? voices.find((voice) =>
+        voice.lang.toLowerCase().startsWith(lang.slice(0, 2).toLowerCase()))
+      ?? null;
+    utterance.onend = () => {
+      if (utteranceRef.current !== utterance) return;
+      utteranceRef.current = null;
+      setSpeakingMessageId(null);
+    };
+    utterance.onerror = () => {
+      if (utteranceRef.current !== utterance) return;
+      utteranceRef.current = null;
+      setSpeakingMessageId(null);
+      setVoiceError("Speech playback failed. Please try again.");
+    };
+    utteranceRef.current = utterance;
+    setVoiceError("");
+    setSpeakingMessageId(message.id);
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      utteranceRef.current = null;
+      setSpeakingMessageId(null);
+      setVoiceError("Speech playback failed. Please try again.");
+    }
+  };
+
   const newChat = () => {
+    stopSpeaking();
     setConversationId(null);
     setLocalMessages([]);
     setError("");
@@ -232,7 +487,11 @@ export function AgentPage() {
           <div className="flex flex-col gap-1">
             {conversations.data?.items.map((c) => (
               <button key={c.id} type="button"
-                onClick={() => { setConversationId(c.id); setLocalMessages([]); }}
+                onClick={() => {
+                  stopSpeaking();
+                  setConversationId(c.id);
+                  setLocalMessages([]);
+                }}
                 className={`truncate rounded-xl px-3 py-2 text-left text-sm font-semibold ${
                   c.id === conversationId ? "bg-accent/30 text-primary" : "text-ink hover:bg-ivory"}`}>
                 {c.title}
@@ -271,7 +530,27 @@ export function AgentPage() {
                       )}
                       <SourceChips sources={m.sources} />
                       {m.proposed_actions.map((a, i) => <ActionCard key={i} action={a} />)}
-                      <p className="mt-2"><ModeBadge mode={m.mode} /></p>
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <ModeBadge mode={m.mode} />
+                        <button type="button" disabled={!speechAvailable}
+                          onClick={() => toggleSpeaking(m)}
+                          aria-pressed={speakingMessageId === m.id}
+                          aria-label={speakingMessageId === m.id
+                            ? "Stop speaking this answer" : "Read this answer aloud"}
+                          title={speechAvailable
+                            ? speakingMessageId === m.id ? "Stop speaking" : "Read aloud"
+                            : "Speech playback is not supported in this browser."}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                            speakingMessageId === m.id
+                              ? "bg-secondary text-white"
+                              : "bg-card text-secondary ring-1 ring-black/10 hover:bg-accent/30"
+                          } disabled:cursor-not-allowed disabled:opacity-50`}>
+                          {speakingMessageId === m.id
+                            ? <Square size={12} fill="currentColor" />
+                            : <Volume2 size={14} />}
+                          {speakingMessageId === m.id ? "Stop" : "Listen"}
+                        </button>
+                      </div>
                     </>
                   )}
                 </div>
@@ -290,14 +569,46 @@ export function AgentPage() {
               {error}
             </p>
           )}
-          <form onSubmit={submit} className="mt-4 flex gap-2">
-            <input value={input} onChange={(e) => setInput(e.target.value)}
+          <form onSubmit={submit} className="mt-4 space-y-2">
+            <label className="flex w-fit items-center gap-2 text-xs font-bold text-muted">
+              Voice language
+              <select aria-label="Voice language"
+                value={voiceLanguage}
+                onChange={(event) => setVoiceLanguage(event.target.value as VoiceLanguage)}
+                className="rounded-full border border-black/10 bg-card px-3 py-1.5 text-xs font-semibold text-primary outline-none focus:border-secondary focus:ring-2 focus:ring-accent/50">
+                <option value="ur-roman">Roman Urdu</option>
+                <option value="ur">Urdu</option>
+                <option value="en">English</option>
+              </select>
+            </label>
+            <div className="flex min-w-0 gap-2">
+              <input value={input} onChange={(e) => setInput(e.target.value)}
               placeholder="Ask about overdue payments, balances, revenue…"
               className="min-w-0 flex-1 rounded-full border border-black/10 bg-card px-4 py-3 text-sm outline-none focus:border-secondary focus:ring-2 focus:ring-accent/50" />
-            <button type="submit" disabled={send.isPending || !input.trim()}
-              className="inline-flex shrink-0 items-center gap-2 rounded-full bg-secondary px-5 py-3 text-sm font-bold text-white hover:bg-primary disabled:opacity-60">
-              <Send size={16} /> Ask
-            </button>
+              <button type="button" disabled={!recognitionAvailable || send.isPending}
+                onClick={toggleListening}
+                aria-pressed={isListening}
+                aria-label={isListening ? "Stop voice input" : "Start voice input"}
+                title={recognitionAvailable
+                  ? isListening ? "Stop voice input" : "Start voice input"
+                  : VOICE_INPUT_UNSUPPORTED}
+                className={`grid h-11 w-11 shrink-0 place-items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  isListening
+                    ? "animate-pulse bg-red-600 text-white"
+                    : "bg-card text-secondary ring-1 ring-black/10 hover:bg-accent/30"
+                }`}>
+                {isListening ? <MicOff size={18} /> : <Mic size={18} />}
+              </button>
+              <button type="submit" disabled={send.isPending || !input.trim()}
+                className="inline-flex shrink-0 items-center gap-2 rounded-full bg-secondary px-4 py-3 text-sm font-bold text-white hover:bg-primary disabled:opacity-60 sm:px-5">
+                <Send size={16} /> Ask
+              </button>
+            </div>
+            <p aria-live="polite" className={`min-h-4 text-xs font-semibold ${
+              voiceError ? "text-red-700" : isListening ? "text-red-600" : "text-muted"
+            }`}>
+              {voiceError || voiceStatus || (isListening ? "Listening… speak now" : "")}
+            </p>
           </form>
         </section>
       </div>
